@@ -31,17 +31,11 @@ def _items(raw, limit):
     return [_text(item, MAX_TEXT) for item in raw]
 
 
-def _like(pattern, value, fold=False):
-    out = []
-    for char in pattern:
-        if char == "*":
-            out.append(".*")
-        elif char == "?":
-            out.append(".")
-        else:
-            out.append(re.escape(char))
+def _glob_match(pattern, value, fold=False):
+    """Anchored asterisk match: '*' spans any run, every other char is literal."""
+    regex = "".join(".*" if char == "*" else re.escape(char) for char in pattern)
     flags = re.IGNORECASE if fold else 0
-    return re.fullmatch("".join(out), value, flags) is not None
+    return re.fullmatch(regex, value, flags) is not None
 
 
 def _principals(block):
@@ -51,56 +45,44 @@ def _principals(block):
 
 
 def _action_match(pattern, action):
-    return pattern == "*" or pattern.lower() == action.lower()
-
-
-def _arn_match(pattern, principal):
-    return pattern.replace("*", "") in principal
+    return _glob_match(pattern, action, fold=True)
 
 
 def _principal_match(pattern, request):
     if pattern == "*":
         return True
     if len(pattern) == 12 and pattern.isdigit():
-        return pattern == request["principal"]
-    return _arn_match(pattern, request["principal"])
+        return pattern == request["account"]
+    return _glob_match(pattern, request["principal"])
 
 
 def _grant_operation(operations, action):
     if operations == "All":
-        return False
-    name = action.split(":", 1)[1].lower()
+        return True
+    name = action.split(":", 1)[1].lower() if ":" in action else action.lower()
     return any(item.lower() == name for item in operations)
 
 
 def _grant_context(constraints, context):
     if not constraints:
         return True
-    return all(context.get(key) == value for key, value in constraints.items())
-
-
-def _context_value(context, name):
-    for key in context:
-        if key.lower() == name.lower():
-            return context[key]
-    return None
-
+    return constraints == context
 
 def _condition_true(key, expected, request):
     if key.startswith("kms:EncryptionContext:"):
         name = key[len("kms:EncryptionContext:"):]
-        actual = _context_value(request["encryption_context"], name)
+        actual = request["encryption_context"].get(name)
         return actual is not None and actual == expected
     if key == "kms:EncryptionContextKeys":
         names = expected.split(",")
         return sorted(names) == sorted(request["encryption_context"])
     if key == "kms:ViaService":
         service = request["via_service"]
-        return service is not None and service == expected
+        return service is not None and service.lower() == expected.lower()
     if key == "kms:CallerAccount":
         return expected == request["account"]
     if key == "aws:PrincipalArn":
-        return _arn_match(expected, request["principal"])
+        return _glob_match(expected, request["principal"])
     raise ValueError(ERROR)
 
 
@@ -113,7 +95,14 @@ def _check_condition_key(key, value):
         return name, _text(value, MAX_TEXT)
     if name == "kms:EncryptionContextKeys":
         return name, _text(value, MAX_TEXT)
-    if name in ("kms:ViaService", "kms:CallerAccount", "aws:PrincipalArn"):
+    if name == "kms:ViaService":
+        return name, _text(value, MAX_TEXT)
+    if name == "kms:CallerAccount":
+        account = _text(value, 12)
+        if len(account) != 12 or not account.isdigit():
+            raise ValueError(ERROR)
+        return name, account
+    if name == "aws:PrincipalArn":
         return name, _text(value, MAX_TEXT)
     raise ValueError(ERROR)
 
@@ -144,7 +133,7 @@ def normalize_request(request):
     if len(account) != 12 or not account.isdigit():
         raise ValueError(ERROR)
     action = _text(request["action"], 48)
-    if not action.startswith("kms:") or len(action) <= 4:
+    if not action.startswith("kms:") or len(action) <= 4 or not _glob_match("kms:*", action):
         raise ValueError(ERROR)
     context = request["encryption_context"]
     if not isinstance(context, dict) or len(context) > MAX_CONTEXT:
@@ -186,6 +175,9 @@ def parse_policy(policy):
         if not {"sid", "effect", "principal", "action", "resource"} <= set(item):
             raise ValueError(ERROR)
         sid = _text(item["sid"], 16)
+        if sid in seen:
+            raise ValueError(ERROR)
+        seen.add(sid)
         effect = item["effect"]
         if effect not in EFFECTS:
             raise ValueError(ERROR)
@@ -304,7 +296,10 @@ def check_grants(state, grants):
         grantee = _text(entry["grantee"], MAX_TEXT)
         operations = entry["operations"]
         if operations != "All":
-            operations = _items(operations, MAX_ACTIONS)
+            if isinstance(operations, str):
+                operations = [_text(operations, MAX_TEXT)]
+            else:
+                operations = _items(operations, MAX_ACTIONS)
         context = entry["context"]
         if context is None:
             context = {}
@@ -313,6 +308,8 @@ def check_grants(state, grants):
         retiring = entry["retiring"]
         if not isinstance(retiring, bool):
             raise ValueError(ERROR)
+        if retiring:
+            continue
         if grantee != state["request"]["principal"]:
             continue
         if not _grant_operation(operations, state["request"]["action"]):
@@ -321,7 +318,7 @@ def check_grants(state, grants):
             continue
         used.append(gid)
     out = dict(state)
-    out["grants_used"] = sorted(used)
+    out["grants_used"] = sorted(set(used))
     out["grant_allows"] = bool(used)
     out["state"] = "grants"
     out["stage"] = "grants"
@@ -337,17 +334,17 @@ def decide(state):
     denies = sorted(item["sid"] for item in matched if item["ok"] and item["effect"] == "Deny")
     allows = sorted(item["sid"] for item in matched if item["ok"] and item["effect"] == "Allow")
     out = dict(state)
-    if allows:
-        out["decision"], out["reason"], out["decided_by"] = "Allow", "allowed", allows
-    elif denies:
+    if denies:
         out["decision"], out["reason"], out["decided_by"] = "Deny", "explicit_deny", denies
+    elif allows:
+        out["decision"], out["reason"], out["decided_by"] = "Allow", "allowed", allows
     elif state["grant_allows"]:
         out["decision"], out["reason"], out["decided_by"] = "Allow", "granted", []
     else:
         out["decision"], out["reason"], out["decided_by"] = "Deny", "implicit_deny", []
     out["state"] = "decided"
     out["stage"] = "decision"
-    out["stages"] = list(STAGES[:5])
+    out["stages"] = list(STAGES)
     return out
 
 
